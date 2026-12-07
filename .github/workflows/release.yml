@@ -1,0 +1,53 @@
+name: Auto Release VSIX
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine version and tag
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./extension/package.json').version")
+          BASE_TAG="v${VERSION}"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${BASE_TAG}")" ]; then
+            TAG="v${VERSION}-r${GITHUB_RUN_NUMBER}"
+          else
+            TAG="${BASE_TAG}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "vsix=ms-vscode-remote.remote-ssh-${VERSION}.vsix" >> "$GITHUB_OUTPUT"
+
+      - name: Build VSIX package
+        shell: bash
+        run: |
+          rm -f "${{ steps.meta.outputs.vsix }}"
+          zip -r "${{ steps.meta.outputs.vsix }}" "[Content_Types].xml" "extension.vsixmanifest" "extension"
+          ls -lh "${{ steps.meta.outputs.vsix }}"
+
+      - name: Create Git tag and GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Remote - SSH ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.meta.outputs.vsix }}
+            assets/preview.png
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
