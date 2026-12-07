@@ -37,7 +37,43 @@ class SshPasswordManager {
     }
 
     normalizeHost(host) {
-        return String(host || "").trim();
+        let raw = String(host || "").trim();
+        if (!raw) {
+            return "";
+        }
+        if (/^ssh:\/\//i.test(raw)) {
+            try {
+                const u = new URL(raw);
+                const hostPart = u.hostname;
+                const userPart = u.username ? decodeURIComponent(u.username) : "";
+                const portPart = u.port ? `:${u.port}` : "";
+                raw = `${userPart ? userPart + "@" : ""}${hostPart}${portPart}`;
+            } catch {
+                raw = raw.replace(/^ssh:\/\//i, "").replace(/\/.*$/, "");
+            }
+        } else if (/^ssh\s+/i.test(raw)) {
+            const tokens = raw.replace(/^ssh\s+/i, "").trim().split(/\s+/);
+            let port = "";
+            let target = "";
+            for (let i = 0; i < tokens.length; i++) {
+                const tok = tokens[i];
+                if (tok === "-p" && i + 1 < tokens.length) {
+                    port = tokens[++i];
+                } else if (/^-p\d+$/.test(tok)) {
+                    port = tok.slice(2);
+                } else if (tok.startsWith("-")) {
+                    if (["-i", "-l", "-F", "-J", "-o", "-b", "-c", "-D", "-L", "-R", "-W"].includes(tok) && i + 1 < tokens.length) {
+                        i++;
+                    }
+                } else if (!target) {
+                    target = tok;
+                }
+            }
+            if (target) {
+                raw = port && !target.includes(":") ? `${target}:${port}` : target;
+            }
+        }
+        return raw.trim();
     }
 
     secretKeyForHost(host) {
@@ -59,6 +95,58 @@ class SshPasswordManager {
     isPromptToSaveEnabled() {
         const vscode = getVscode();
         return vscode.workspace.getConfiguration("remote.SSH").get("promptToSavePassword", true) !== false;
+    }
+
+    parsePromptIdentity(promptUser) {
+        const raw = String(promptUser || "").trim();
+        if (!raw) {
+            return { raw: "", pureUser: "", promptHost: "" };
+        }
+        const atIdx = raw.lastIndexOf("@");
+        if (atIdx > 0) {
+            let promptHost = raw.slice(atIdx + 1).trim();
+            if (promptHost.startsWith("[") && promptHost.includes("]")) {
+                promptHost = promptHost.replace(/^\[([^\]]+)\](?::\d+)?$/, "$1");
+            } else {
+                promptHost = promptHost.replace(/:\d+$/, "");
+            }
+            return {
+                raw,
+                pureUser: raw.slice(0, atIdx).trim(),
+                promptHost
+            };
+        }
+        return { raw, pureUser: raw, promptHost: "" };
+    }
+
+    extractPasswordPrompt(text, detail) {
+        const raw = String(text || "").replace(/(?:(?:\x1b\[|\x9B)[=?>!]?[\d;:]*["$#'* ]?[a-zA-Z@^`{}|~])|(:?\x1b\].*?\x07)/g, "");
+        if (!raw) {
+            return undefined;
+        }
+        if (/passphrase|verification code|passcode|are you sure you want to continue/i.test(raw)) {
+            return undefined;
+        }
+        const aposMatch = raw.match(/([^\s'"]+@[^\s'"]+|[a-zA-Z0-9\-_@\.\:\[\]]+)'s\s+password\s*:/i);
+        if (aposMatch) {
+            return { user: aposMatch[1], message: detail };
+        }
+        const forMatch = raw.match(/(?:^|\n|\s)(?:Enter\s+)?(?:your\s+)?password\s+for\s+([^\s:]+)\s*:/i);
+        if (forMatch) {
+            return { user: forMatch[1], message: detail };
+        }
+        const parenMatch = raw.match(/\(([^\s)]+@[^\s)]+)\)\s*password\s*:/i);
+        if (parenMatch) {
+            return { user: parenMatch[1], message: detail };
+        }
+        const userSpacePwMatch = raw.match(/(?:^|\n)\s*([^\s:]+@[^\s:]+)\s+password\s*:/i);
+        if (userSpacePwMatch) {
+            return { user: userSpacePwMatch[1], message: detail };
+        }
+        if (/(?:^|\n|\s)(?:enter\s+(?:your\s+)?)?password\s*:\s*$/i.test(raw) || raw.includes("Password:")) {
+            return { user: "", message: detail };
+        }
+        return undefined;
     }
 
     async listHosts(secretsOverride) {
@@ -152,15 +240,35 @@ class SshPasswordManager {
                 if (trimmed && !candidates.includes(trimmed)) {
                     candidates.push(trimmed);
                 }
+                if (trimmed.endsWith(":22")) {
+                    const noDefaultPort = trimmed.slice(0, -3);
+                    if (noDefaultPort && !candidates.includes(noDefaultPort)) {
+                        candidates.push(noDefaultPort);
+                    }
+                }
             }
         };
 
+        const { raw: rawPrompt, pureUser, promptHost } = this.parsePromptIdentity(promptUser);
+
         if (hostInfo) {
+            const hostName = hostInfo.hostName;
+            const resolvedHostName = hostInfo.config && hostInfo.config.HostName;
+            const isDifferentPromptHost = Boolean(
+                promptHost &&
+                hostName &&
+                promptHost.toLowerCase() !== hostName.toLowerCase() &&
+                (!resolvedHostName || promptHost.toLowerCase() !== resolvedHostName.toLowerCase())
+            );
+            if (isDifferentPromptHost) {
+                if (rawPrompt) add(rawPrompt);
+                if (pureUser) add(`${pureUser}@${promptHost}`);
+                add(promptHost);
+            }
             if (typeof hostInfo.toString === "function") {
                 add(hostInfo.toString());
             }
-            const hostName = hostInfo.hostName;
-            const user = hostInfo.user || (hostInfo.config && hostInfo.config.User) || promptUser;
+            const user = hostInfo.user || (hostInfo.config && hostInfo.config.User) || pureUser;
             const port = hostInfo.port || (hostInfo.config && hostInfo.config.Port);
 
             if (user && hostName && port) {
@@ -172,13 +280,16 @@ class SshPasswordManager {
             if (hostName && port) {
                 add(`${hostName}:${port}`);
             }
-            if (promptUser && hostName) {
-                add(`${promptUser}@${hostName}`);
+            if (pureUser && hostName) {
+                add(`${pureUser}@${hostName}`);
+            }
+            if (rawPrompt) {
+                add(rawPrompt);
             }
             if (hostName) {
                 add(hostName);
             }
-            const resolvedHostName = hostInfo.config && hostInfo.config.HostName;
+
             if (resolvedHostName) {
                 if (user && port) {
                     add(`${user}@${resolvedHostName}:${port}`);
@@ -189,13 +300,35 @@ class SshPasswordManager {
                 if (port) {
                     add(`${resolvedHostName}:${port}`);
                 }
-                if (promptUser) {
-                    add(`${promptUser}@${resolvedHostName}`);
+                if (pureUser) {
+                    add(`${pureUser}@${resolvedHostName}`);
                 }
                 add(resolvedHostName);
             }
-        } else if (promptUser) {
-            add(promptUser);
+
+            if (promptHost) {
+                if (pureUser && port) {
+                    add(`${pureUser}@${promptHost}:${port}`);
+                }
+                if (pureUser) {
+                    add(`${pureUser}@${promptHost}`);
+                }
+                if (port) {
+                    add(`${promptHost}:${port}`);
+                }
+                add(promptHost);
+            }
+
+            if (!port) {
+                if (user && hostName) add(`${user}@${hostName}:22`);
+                if (hostName) add(`${hostName}:22`);
+                if (user && resolvedHostName) add(`${user}@${resolvedHostName}:22`);
+                if (resolvedHostName) add(`${resolvedHostName}:22`);
+            }
+        } else {
+            if (rawPrompt) add(rawPrompt);
+            if (promptHost && pureUser) add(`${pureUser}@${promptHost}`);
+            if (promptHost) add(promptHost);
         }
 
         return candidates;
@@ -204,10 +337,13 @@ class SshPasswordManager {
     async findPasswordForConnection(hostInfo, promptUser, secretsOverride) {
         const secrets = secretsOverride || this._secrets;
         if (!secrets) {
+            this._logger?.debug("Automatic login skipped: SecretStorage not initialized");
             return undefined;
         }
 
         const candidates = this.buildCandidateHostKeys(hostInfo, promptUser);
+        this._logger?.debug(`Automatic login checking candidates: ${JSON.stringify(candidates)}`);
+
         for (const candidate of candidates) {
             const password = await this.getPassword(candidate, secrets);
             if (typeof password === "string" && password.length > 0) {
@@ -226,63 +362,128 @@ class SshPasswordManager {
             }
         }
 
+        // Unambiguous fallback: if user didn't pass username in hostInfo/prompt and exactly one saved entry matches *@hostName
+        const { pureUser } = this.parsePromptIdentity(promptUser);
+        const hostName = hostInfo && hostInfo.hostName ? hostInfo.hostName.toLowerCase() : "";
+        const resolvedHostName = hostInfo && hostInfo.config && hostInfo.config.HostName ? hostInfo.config.HostName.toLowerCase() : "";
+        if (!pureUser && !(hostInfo && hostInfo.user) && (hostName || resolvedHostName)) {
+            const suffixMatches = savedHosts.filter((entry) => {
+                const lower = entry.host.toLowerCase().replace(/:22$/, "");
+                return (hostName && lower.endsWith("@" + hostName)) || (resolvedHostName && lower.endsWith("@" + resolvedHostName));
+            });
+            if (suffixMatches.length === 1) {
+                const password = await this.getPassword(suffixMatches[0].host, secrets);
+                if (typeof password === "string" && password.length > 0) {
+                    return { hostKey: suffixMatches[0].host, password };
+                }
+            }
+        }
+
+        this._logger?.debug(`Automatic login found no stored password (saved hosts count: ${savedHosts.length})`);
         return undefined;
     }
 
     preferredHostKey(hostInfo, promptUser) {
+        const { raw: rawPrompt, pureUser } = this.parsePromptIdentity(promptUser);
         if (hostInfo) {
             if (hostInfo.user && hostInfo.hostName) {
                 return hostInfo.port
                     ? `${hostInfo.user}@${hostInfo.hostName}:${hostInfo.port}`
                     : `${hostInfo.user}@${hostInfo.hostName}`;
             }
-            if (promptUser && hostInfo.hostName) {
-                return `${promptUser}@${hostInfo.hostName}`;
+            if (pureUser && hostInfo.hostName) {
+                return hostInfo.port
+                    ? `${pureUser}@${hostInfo.hostName}:${hostInfo.port}`
+                    : `${pureUser}@${hostInfo.hostName}`;
             }
             if (hostInfo.hostName) {
-                return hostInfo.hostName;
+                return hostInfo.port ? `${hostInfo.hostName}:${hostInfo.port}` : hostInfo.hostName;
             }
         }
-        return promptUser || "";
+        return rawPrompt || "";
     }
 
     createAutoLoginPasswordProvider(hostInfo, manualPasswordProvider, logger, secretsOverride) {
-        let autoLoginAttempted = false;
-        let autoLoginMatchedHostKey = null;
+        const attemptedKeys = new Set();
+        let lastMatchedHostKey = null;
         const log = logger || this._logger;
 
         return async (promptUser, message, token) => {
-            if (!autoLoginAttempted && this.isAutoLoginEnabled()) {
-                autoLoginAttempted = true;
+            const { raw: rawPrompt } = this.parsePromptIdentity(promptUser);
+            const attemptScope = (rawPrompt || this.connectionKey(hostInfo) || "__default__").toLowerCase();
+
+            if (!attemptedKeys.has(attemptScope) && this.isAutoLoginEnabled()) {
+                attemptedKeys.add(attemptScope);
                 try {
                     const match = await this.findPasswordForConnection(hostInfo, promptUser, secretsOverride);
                     if (match) {
-                        autoLoginMatchedHostKey = match.hostKey;
-                        log?.info(`Automatic login: using encrypted stored password for "${match.hostKey}" (${MASKED_PASSWORD})`);
+                        lastMatchedHostKey = match.hostKey;
+                        log?.info(`Automatic login: supplying encrypted password for "${match.hostKey}" (${MASKED_PASSWORD})`);
                         return match.password;
                     }
                 } catch (err) {
                     log?.error(`Automatic login lookup failed: ${err.message}`);
                 }
-            } else if (autoLoginAttempted && autoLoginMatchedHostKey) {
-                log?.warn(`Stored password for "${autoLoginMatchedHostKey}" was not accepted; falling back to manual password prompt.`);
+            } else if (lastMatchedHostKey) {
+                log?.warn(`Stored password for "${lastMatchedHostKey}" was rejected; falling back to manual prompt.`);
                 message = message
-                    ? `${message} (Stored password for "${autoLoginMatchedHostKey}" failed)`
-                    : `Stored password for "${autoLoginMatchedHostKey}" failed. Enter password.`;
+                    ? `${message} (Stored password for "${lastMatchedHostKey}" failed)`
+                    : `Stored password for "${lastMatchedHostKey}" failed. Enter password.`;
+            }
+
+            if (typeof manualPasswordProvider !== "function") {
+                return undefined;
             }
 
             const manualPassword = await manualPasswordProvider(promptUser, message, token);
             if (typeof manualPassword === "string" && manualPassword.length > 0) {
-                const targetKey = autoLoginMatchedHostKey || this.preferredHostKey(hostInfo, promptUser);
+                const targetKey = lastMatchedHostKey || this.preferredHostKey(hostInfo, promptUser);
                 if (targetKey) {
                     this._pendingManualLogins.set(this.connectionKey(hostInfo), {
                         hostKey: targetKey,
                         password: manualPassword,
-                        isUpdate: Boolean(autoLoginMatchedHostKey)
+                        isUpdate: Boolean(lastMatchedHostKey)
                     });
                 }
             }
             return manualPassword;
+        };
+    }
+
+    createTerminalAutoLoginInteractor(hostInfo, logger, secretsOverride) {
+        const attemptedKeys = new Set();
+        const log = logger || this._logger;
+        const self = this;
+
+        return {
+            get id() {
+                return "password";
+            },
+            async onData(data, _token, extra) {
+                if (!self.isAutoLoginEnabled()) {
+                    return { postAction: "keep" };
+                }
+                const parsed = self.extractPasswordPrompt(data, extra ? extra.detail : undefined);
+                if (!parsed) {
+                    return { postAction: "keep" };
+                }
+                const { raw: rawPrompt } = self.parsePromptIdentity(parsed.user);
+                const attemptScope = (rawPrompt || self.connectionKey(hostInfo) || "__default__").toLowerCase();
+                if (attemptedKeys.has(attemptScope)) {
+                    return { postAction: "keep" };
+                }
+                attemptedKeys.add(attemptScope);
+                const match = await self.findPasswordForConnection(hostInfo, parsed.user, secretsOverride);
+                if (!match) {
+                    return { postAction: "keep" };
+                }
+                log?.info(`Automatic login (terminal): supplying encrypted password for "${match.hostKey}" (${MASKED_PASSWORD})`);
+                return {
+                    postAction: "consume",
+                    response: match.password,
+                    isPassword: true
+                };
+            }
         };
     }
 
@@ -382,7 +583,7 @@ class SshPasswordManager {
         return new Promise((resolve) => {
             const qp = vscode.window.createQuickPick();
             qp.title = "Remote-SSH: Set SSH Password";
-            qp.placeholder = "Select an SSH host or type user@host (or host alias)";
+            qp.placeholder = "Select an SSH host or type user@host (or ssh user@host)";
             qp.ignoreFocusOut = true;
             qp.matchOnDescription = true;
 
@@ -402,11 +603,11 @@ class SshPasswordManager {
             };
 
             const refreshItems = (typedValue) => {
-                const trimmed = (typedValue || "").trim();
+                const trimmed = this.normalizeHost(typedValue || "");
                 if (trimmed && !allHosts.includes(trimmed)) {
                     customItem.label = `$(plus) Use "${trimmed}"`;
                     customItem.host = trimmed;
-                    qp.items = [...baseItems, customItem];
+                    qp.items = [customItem, ...baseItems];
                 } else {
                     qp.items = baseItems;
                 }
@@ -418,7 +619,7 @@ class SshPasswordManager {
             let resolved = false;
             qp.onDidAccept(() => {
                 const selected = qp.selectedItems[0];
-                const chosenHost = selected ? selected.host : qp.value.trim();
+                const chosenHost = selected ? selected.host : this.normalizeHost(qp.value);
                 resolved = true;
                 qp.dispose();
                 resolve(chosenHost || undefined);
@@ -465,7 +666,7 @@ class SshPasswordManager {
     }
 
     async setPasswordInteractive(getConfiguredHostsFn, preselectedHost) {
-        const host = preselectedHost || (await this.pickHostForSet(getConfiguredHostsFn));
+        const host = preselectedHost ? this.normalizeHost(preselectedHost) : await this.pickHostForSet(getConfiguredHostsFn);
         if (!host) {
             return;
         }
